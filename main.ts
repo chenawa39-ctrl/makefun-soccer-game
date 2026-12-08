@@ -20,6 +20,34 @@ const caps = {
 const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const jpegSignature = Buffer.from([0xff, 0xd8, 0xff]);
 
+function imageDimensions(bytes: Buffer, png: boolean, label: string) {
+  if (png) {
+    if (bytes.length < 33 || bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR') {
+      throw new Error(`${label} has no valid PNG IHDR chunk`);
+    }
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  }
+
+  let offset = 2;
+  while (offset < bytes.length && bytes[offset] === 0xff) {
+    // JPEG permits repeated FF fill bytes before a marker.
+    while (bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++];
+    if (marker === 0x00 || marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > bytes.length) break;
+    const length = bytes.readUInt16BE(offset);
+    if (length < 2 || offset + length > bytes.length) break;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 8) break;
+      return { width: bytes.readUInt16BE(offset + 5), height: bytes.readUInt16BE(offset + 3) };
+    }
+    offset += length;
+  }
+  throw new Error(`${label} has no valid JPEG SOF0, SOF1, or SOF2 frame header`);
+}
+
 function validateGame() {
   const tree = readGameTree(join(here, 'game'), {
     game_max_files: caps.game_max_files,
@@ -59,7 +87,8 @@ function readScreenshots() {
     throw new Error(`screenshots/ has ${names.length} images (limit ${caps.screenshots.max}): ${names.join(', ')}`);
   }
 
-  return names.map(name => {
+  const dimensionMismatches: string[] = [];
+  const images = names.map(name => {
     const label = `screenshots/${name}`;
     if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) {
       throw new Error(`${label} has an invalid dossier image filename`);
@@ -78,8 +107,16 @@ function readScreenshots() {
     if (!bytes.subarray(0, signature.length).equals(signature)) {
       throw new Error(`${label} has a ${extension} extension but its file signature does not match`);
     }
+    const { width, height } = imageDimensions(bytes, extension === '.png', label);
+    if (width !== 1280 || height !== 720) {
+      dimensionMismatches.push(`${label} is ${width}x${height}`);
+    }
     return { name, bytes };
   });
+  if (dimensionMismatches.length > 0) {
+    throw new Error(`${dimensionMismatches.join(', ')} (must be 1280x720)`);
+  }
+  return images;
 }
 
 function containsPath(parent: string, child: string) {
